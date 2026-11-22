@@ -52,3 +52,29 @@ def test_oncall_user_without_contact_methods_or_surname():
     assert (person["first_name"], person["last_name"]) == ("Cher", "")
     assert person["contact_methods"] == {"email": [], "phone": [], "sms": []}
     assert person["until"] is None
+
+
+# --- Task 6: incident_summary ------------------------------------------------------------
+from pd_mcp.shaping import incident_summary  # noqa: E402
+from tests.fixtures import incident  # noqa: E402
+
+
+def test_incident_summary_shape():
+    inc = incident("Q1", 6, "Checkout down", "PG6HW8H", "Widget Pro Beta", "P24Y8QQ",
+                   priority="P1", assignees=("Kyle Martinez", "Samuel Huang"))
+    assert incident_summary(inc) == {
+        "id": "Q1", "number": 6, "title": "Checkout down", "status": "triggered",
+        "urgency": "high", "priority": "P1", "service": {"id": "PG6HW8H", "name": "Widget Pro Beta"},
+        "created_at": "2026-11-22T10:00:00Z", "assigned_to": ["Kyle Martinez", "Samuel Huang"],
+        "acknowledged_by": [],
+    }
+
+
+def test_incident_summary_ack_timeout_counts_as_unacked():
+    inc = incident("Q1", 6, "t", "S", "Svc", "EP", status="triggered", acked_by="Kyle Martinez")
+    assert incident_summary(inc)["acknowledged_by"] == []
+
+
+def test_incident_summary_acknowledged():
+    inc = incident("Q1", 6, "t", "S", "Svc", "EP", status="acknowledged", acked_by="Kyle Martinez")
+    assert incident_summary(inc)["acknowledged_by"] == [{"name": "Kyle Martinez", "at": "2026-11-22T10:05:00Z"}]

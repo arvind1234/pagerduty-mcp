@@ -12,9 +12,10 @@ from typing import Callable
 
 from pd_mcp.client import PagerDutyClient, PagerDutyError
 from pd_mcp.config import Settings
-from pd_mcp.shaping import shape_oncall_levels
+from pd_mcp.shaping import incident_summary, shape_oncall_levels
 
 WONT_PAGE_STATUSES = {"disabled", "maintenance"}
+OPEN_STATUSES = [("statuses[]", "triggered"), ("statuses[]", "acknowledged")]
 
 
 class AmbiguousMatch(Exception):
@@ -48,6 +49,7 @@ class Tools:
         self._now = now
         self._clock = clock
         self._services_cache: tuple[float, list[dict]] | None = None
+        self._me: str | None = None
 
     # --- services -------------------------------------------------------------------------
 
@@ -119,4 +121,50 @@ class Tools:
             result["warning"] = f"Service is {svc['status']}; it will not page anyone right now."
         if not levels:
             result["message"] = f"No one is currently on call for {svc['name']}"
+        return result
+
+    # --- users ----------------------------------------------------------------------------
+
+    def resolve_user_id(self, assigned_to: str) -> str:
+        """"me" -> the token's own user (user-level tokens only); otherwise a name/email search."""
+        q = (assigned_to or "").strip()
+        if q.lower() == "me":
+            if self._me is None:
+                try:
+                    self._me = self.client.get("/users/me")["user"]["id"]
+                except PagerDutyError:
+                    raise PagerDutyError(
+                        "identity_unknown",
+                        "This server uses an account-level token, so it can't tell who 'me' is. "
+                        "Ask the user for their name or email.") from None
+            return self._me
+        users = self.client.get("/users", [("query", q)]).get("users", [])
+        if len(users) == 1:
+            return users[0]["id"]
+        if not users:
+            raise PagerDutyError("not_found", f"No PagerDuty user matches '{q}'.")
+        raise AmbiguousMatch([{"id": u["id"], "name": u.get("name"), "email": u.get("email")} for u in users])
+
+    # --- incidents ------------------------------------------------------------------------
+
+    def list_open_incidents(self, service: str | None = None, urgency: str | None = None,
+                            assigned_to: str | None = None, limit: int = 50) -> dict:
+        params = list(OPEN_STATUSES)
+        filters = []
+        if service:
+            svc = self.resolve_service(service)
+            params.append(("service_ids[]", svc["id"]))
+            filters.append(f"service={svc['name']}")
+        if urgency:
+            params.append(("urgencies[]", urgency))
+            filters.append(f"urgency={urgency}")
+        if assigned_to:
+            params.append(("user_ids[]", self.resolve_user_id(assigned_to)))
+            filters.append(f"assigned_to={assigned_to}")
+        incidents, truncated = self.client.paginate(
+            "/incidents", "incidents", params, max_items=max(1, min(int(limit), 100)))
+        result = {"incidents": [incident_summary(i) for i in incidents],
+                  "count": len(incidents), "truncated": truncated}
+        if not incidents:
+            result["message"] = "No open incidents" + (f" matching {', '.join(filters)}" if filters else "")
         return result

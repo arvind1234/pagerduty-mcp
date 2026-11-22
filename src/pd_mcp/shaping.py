@@ -57,3 +57,30 @@ def shape_oncall_levels(oncalls: list[dict]) -> list[dict]:
         if user.get("id") not in people:
             people[user.get("id")] = shape_person(user, entry.get("end"))
     return [{"level": level, "on_call": list(people.values())} for level, people in sorted(levels.items())]
+
+
+def incident_summary(inc: dict) -> dict:
+    """The fields an agent needs to talk about an incident in a list.
+
+    "Acknowledged" follows the incident status, not the acknowledgements list: an
+    acknowledgement can time out and the incident goes back to triggered while the
+    old acknowledgement is still listed.
+    """
+    status = inc.get("status")
+    service = inc.get("service") or {}
+    acked = []
+    if status == "acknowledged":
+        acked = [{"name": (a.get("acknowledger") or {}).get("summary"), "at": a.get("at")}
+                 for a in inc.get("acknowledgements") or []]
+    return {
+        "id": inc.get("id"),
+        "number": inc.get("incident_number"),
+        "title": inc.get("title"),
+        "status": status,
+        "urgency": inc.get("urgency"),
+        "priority": (inc.get("priority") or {}).get("summary"),
+        "service": {"id": service.get("id"), "name": service.get("summary")},
+        "created_at": inc.get("created_at"),
+        "assigned_to": [(a.get("assignee") or {}).get("summary") for a in inc.get("assignments") or []],
+        "acknowledged_by": acked,
+    }

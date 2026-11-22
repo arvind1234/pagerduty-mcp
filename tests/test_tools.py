@@ -116,3 +116,81 @@ def test_who_is_on_call_warns_when_service_wont_page(fake, status):
     fake.add("/oncalls", {"oncalls": [oncall("PEPX", 1, KYLE)], "more": False})
     out = tools.who_is_on_call("Legacy Billing")
     assert out["warning"] == f"Service is {status}; it will not page anyone right now."
+
+
+# --- Task 6: list_open_incidents, assigned_to --------------------------------------------
+from tests.conftest import rl  # noqa: E402
+from tests.fixtures import incident  # noqa: E402
+
+
+def test_list_open_incidents_filters_are_server_side(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/incidents", {"incidents": [incident("Q1", 6, "t", "PG6HW8H", "Widget Pro Beta", "P24Y8QQ")],
+                            "more": False})
+    out = tools.list_open_incidents(service="Widget Pro Beta", urgency="high")
+    p = paths(fake, "/incidents")[0].url.params
+    assert p.get_list("statuses[]") == ["triggered", "acknowledged"]
+    assert p.get_list("service_ids[]") == ["PG6HW8H"]
+    assert p.get_list("urgencies[]") == ["high"]
+    assert out["count"] == 1 and out["truncated"] is False
+    assert out["incidents"][0]["number"] == 6
+
+
+def test_list_open_incidents_empty_message(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/incidents", {"incidents": [], "more": False})
+    out = tools.list_open_incidents(urgency="high")
+    assert out["incidents"] == []
+    assert out["message"] == "No open incidents matching urgency=high"
+
+
+def test_assigned_to_me_with_account_token(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users/me", rl(400, body={"error": {"message": "account-level access token"}}))
+    with pytest.raises(PagerDutyError) as e:
+        tools.list_open_incidents(assigned_to="me")
+    assert e.value.code == "identity_unknown"
+    assert "name or email" in e.value.message
+
+
+def test_assigned_to_me_with_user_token_is_cached(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users/me", {"user": {"id": "P8FOW6X", "name": "Kyle Martinez"}})
+    fake.add("/incidents", {"incidents": [], "more": False})
+    tools.list_open_incidents(assigned_to="me")
+    tools.list_open_incidents(assigned_to="ME")
+    assert len(paths(fake, "/users/me")) == 1
+    assert paths(fake, "/incidents")[0].url.params.get_list("user_ids[]") == ["P8FOW6X"]
+
+
+def test_assigned_to_name(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users", {"users": [KYLE], "more": False})
+    fake.add("/incidents", {"incidents": [], "more": False})
+    tools.list_open_incidents(assigned_to="Kyle")
+    assert paths(fake, "/users")[0].url.params["query"] == "Kyle"
+    assert paths(fake, "/incidents")[0].url.params.get_list("user_ids[]") == ["P8FOW6X"]
+
+
+def test_assigned_to_ambiguous(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users", {"users": [KYLE, SAM], "more": False})
+    with pytest.raises(AmbiguousMatch):
+        tools.list_open_incidents(assigned_to="example.com")
+
+
+def test_assigned_to_unknown(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users", {"users": [], "more": False})
+    with pytest.raises(PagerDutyError) as e:
+        tools.list_open_incidents(assigned_to="Nobody")
+    assert e.value.code == "not_found"
+
+
+def test_limit_clamped(fake):
+    tools, _ = make_tools(fake)
+    many = [incident(f"Q{i}", i, "t", "S", "Svc", "EP") for i in range(100)]
+    fake.add("/incidents", {"incidents": many, "more": True})
+    out = tools.list_open_incidents(limit=500)
+    assert out["count"] == 100 and out["truncated"] is True
+    assert len(paths(fake, "/incidents")) == 1
