@@ -1,0 +1,59 @@
+"""Pure functions that turn raw PagerDuty JSON into compact, LLM-friendly dicts.
+
+No HTTP here, so every formatting rule can be tested on plain data.
+"""
+
+from __future__ import annotations
+
+_CONTACT_TYPES = {
+    "email_contact_method": "email",
+    "phone_contact_method": "phone",
+    "sms_contact_method": "sms",
+}
+
+
+def split_name(name: str) -> tuple[str, str]:
+    """PagerDuty stores one `name`; first token is the first name, the rest the last name."""
+    parts = (name or "").split()
+    if not parts:
+        return "", ""
+    return parts[0], " ".join(parts[1:])
+
+
+def format_contact_methods(methods: list[dict]) -> dict[str, list[str]]:
+    """Group email/phone/SMS addresses; phone numbers get a +country prefix when known."""
+    out: dict[str, list[str]] = {"email": [], "phone": [], "sms": []}
+    for method in methods or []:
+        kind = _CONTACT_TYPES.get(method.get("type", ""))
+        address = method.get("address")
+        if not kind or not address:
+            continue
+        country = method.get("country_code")
+        if kind in ("phone", "sms") and country:
+            address = f"+{country} {address}"
+        if address not in out[kind]:
+            out[kind].append(address)
+    return out
+
+
+def shape_person(user: dict, until: str | None) -> dict:
+    first, last = split_name(user.get("name", ""))
+    return {
+        "first_name": first,
+        "last_name": last,
+        "email": user.get("email"),
+        "until": until,
+        "contact_methods": format_contact_methods(user.get("contact_methods", [])),
+    }
+
+
+def shape_oncall_levels(oncalls: list[dict]) -> list[dict]:
+    """Group /oncalls entries by escalation level (ascending), one entry per user per level."""
+    levels: dict[int, dict[str, dict]] = {}
+    for entry in oncalls:
+        user = entry.get("user") or {}
+        level = entry.get("escalation_level", 0)
+        people = levels.setdefault(level, {})
+        if user.get("id") not in people:
+            people[user.get("id")] = shape_person(user, entry.get("end"))
+    return [{"level": level, "on_call": list(people.values())} for level, people in sorted(levels.items())]
