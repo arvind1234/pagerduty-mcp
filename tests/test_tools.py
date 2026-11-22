@@ -306,7 +306,8 @@ def test_board_rows_ranked(fake):
 def test_board_summary(fake):
     out = make_board(fake).get_incident_status_board()
     assert out["summary"] == {"total": 3, "acknowledged": 1, "pct_acknowledged": 33,
-                              "oldest_unacked_minutes": 42, "services_affected": 2}
+                              "oldest_unacked_minutes": 42, "services_affected": 2,
+                              "truncated": False}
 
 
 def test_board_other_open(fake):
@@ -363,3 +364,38 @@ def test_board_all_priorities(fake):
 def test_board_priority_case_insensitive(fake):
     out = make_board(fake).get_incident_status_board(priorities=["p1", "P3"])
     assert len(out["rows"]) == 4
+
+
+# --- Final review fixes -------------------------------------------------------------------
+
+def test_assigned_to_me_rate_limited_is_not_identity_unknown(fake):
+    tools, _ = make_tools(fake)
+    fake.add("/users/me", rl(reset=30))
+    with pytest.raises(PagerDutyError) as e:
+        tools.list_open_incidents(assigned_to="me")
+    assert e.value.code == "rate_limited"
+
+
+@pytest.mark.parametrize("ref", ["", "   ", "#", "../services", "6/alerts", "6?x=1"])
+def test_bad_incident_ref_rejected_without_request(fake, ref):
+    tools, _ = make_tools(fake)
+    with pytest.raises(PagerDutyError) as e:
+        tools.get_incident_context(ref)
+    assert e.value.code == "bad_request"
+    assert fake.requests == []
+
+
+def test_board_reports_truncation(fake):
+    tools, _ = make_tools(fake, BOARD_SERVICES)
+    many = [incident(f"I{i}", i, "t", "SA", "A", "EPA", priority="P1") for i in range(100)]
+    fake.add("/incidents", {"incidents": many, "more": True})
+    fake.add("/oncalls", {"oncalls": [], "more": False})
+    out = tools.get_incident_status_board()
+    assert out["summary"]["truncated"] is True
+    assert "first 1000" in out["warning"]
+
+
+def test_board_not_truncated_by_default(fake):
+    out = make_board(fake).get_incident_status_board()
+    assert out["summary"]["truncated"] is False
+    assert "warning" not in out

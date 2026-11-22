@@ -6,6 +6,7 @@ related records come back via include[], and nothing is fetched once per list it
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timezone
 from typing import Callable
@@ -21,6 +22,7 @@ from pd_mcp.shaping import (
 )
 
 WONT_PAGE_STATUSES = {"disabled", "maintenance"}
+INCIDENT_REF = re.compile(r"[A-Za-z0-9]+")
 OPEN_STATUSES = [("statuses[]", "triggered"), ("statuses[]", "acknowledged")]
 
 
@@ -138,7 +140,9 @@ class Tools:
             if self._me is None:
                 try:
                     self._me = self.client.get("/users/me")["user"]["id"]
-                except PagerDutyError:
+                except PagerDutyError as e:
+                    if e.code not in ("bad_request", "not_found", "auth_failed"):
+                        raise  # rate limits and outages must keep their own error
                     raise PagerDutyError(
                         "identity_unknown",
                         "This server uses an account-level token, so it can't tell who 'me' is. "
@@ -178,6 +182,8 @@ class Tools:
     def get_incident_context(self, incident: str) -> dict:
         """Everything needed to start investigating one incident: 4 requests, no pagination."""
         ref = (incident or "").strip().lstrip("#").strip()
+        if not INCIDENT_REF.fullmatch(ref):
+            raise PagerDutyError("bad_request", "Incident must be an incident ID or number, e.g. '6'.")
         inc = self.client.get(f"/incidents/{ref}")["incident"]
         inc_id = inc["id"]
         alerts = self.client.get(f"/incidents/{inc_id}/alerts", [("limit", 10)]).get("alerts", [])
@@ -220,7 +226,7 @@ class Tools:
         params = list(OPEN_STATUSES)
         if assigned_to:
             params.append(("user_ids[]", self.resolve_user_id(assigned_to)))
-        incidents, _ = self.client.paginate("/incidents", "incidents", params)
+        incidents, truncated = self.client.paginate("/incidents", "incidents", params)
 
         matching, unprioritized_high, other_priorities = [], 0, 0
         for inc in incidents:
@@ -279,11 +285,15 @@ class Tools:
                 "pct_acknowledged": round(100 * acked / len(rows)) if rows else None,
                 "oldest_unacked_minutes": max(unacked_ages) if unacked_ages else None,
                 "services_affected": len(by_service),
+                "truncated": truncated,
             },
             "rows": rows,
             "by_service": list(by_service.values()),
             "other_open": {"unprioritized_high_urgency": unprioritized_high, "other_priorities": other_priorities},
         }
+        if truncated:
+            result["warning"] = ("More than 1000 open incidents; this board covers only the first 1000 "
+                                 "returned by PagerDuty, so counts and percentages are incomplete.")
         if not rows:
             label = "/".join(wanted) + " " if wanted else ""
             result["message"] = f"No open {label}incidents"

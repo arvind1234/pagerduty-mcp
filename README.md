@@ -98,9 +98,14 @@ Guardrails against making things worse:
 - **Shared cooldown:** a 429 with `ratelimit-reset` records "blocked until T" for the whole
   server. Any later request (from another tool, or the model calling again) waits or fails
   immediately **without sending anything to PagerDuty**. One 429 cannot turn into N retries.
-- **Hard limits:** at most 3 retries per request and **10s of total waiting per tool call**
-  (one budget shared by every request in that call). If the required wait is longer than
-  what's left, it fails immediately instead of retrying pointlessly.
+- **Hard limits:** at most 3 retries per request and **10s of total retry waiting per tool
+  call** (one budget shared by every request in that call). If the required wait is longer
+  than what's left, it fails immediately instead of retrying pointlessly. The budget counts
+  waiting, not request time: each request also has a 5s timeout, so a call during a PagerDuty
+  outage can take longer than 10s in the worst case (see tradeoffs).
+- **No sneaking past the cooldown:** the cooldown is set and re-checked while holding the
+  request lock, so a call that was queued behind a request that just got a 429 doesn't send.
+  A 429 without headers also sets a (shorter) cooldown.
 - **Proactive throttle:** when `ratelimit-remaining` drops below 20, pause briefly before the next request.
 - **The model sees a structured error, never an empty list:**
   `{"error": "rate_limited", "retry_after_seconds": 18, "message": "... Do not retry before 18s ..."}`.
@@ -161,6 +166,11 @@ PD_LIVE=1 PAGERDUTY_API_TOKEN=... uv run pytest tests/test_live.py   # read-only
 - **Bounded detail:** 10 most recent alerts and 20 log entries per incident; incident lists
   capped at 100. PagerDuty doesn't store application logs/metrics, so `get_incident_context`
   returns alert payloads and **links** to where the logs live.
+- **Wait budget, not a wall-clock deadline.** Worst case during an outage: 4 attempts × 5s
+  timeout + retry waits. A strict wall-clock deadline (shrinking each request's timeout) is a
+  straightforward next step if MCP clients in practice time out sooner.
+- **Unexpected responses** (non-JSON 200s from proxies, malformed incident references) become
+  structured errors; anything truly unexpected returns `internal_error` rather than a traceback.
 - **Service list cached 60s**, so a just-created service can take up to a minute to appear.
 
 ## Local models

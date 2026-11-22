@@ -57,9 +57,11 @@ def rate_limited(wait: float) -> PagerDutyError:
 def _non_retryable(response: httpx.Response) -> PagerDutyError:
     status = response.status_code
     try:
-        detail = response.json().get("error", {}).get("message", "")
+        body = response.json()
     except ValueError:
-        detail = ""
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    detail = error.get("message", "") if isinstance(error, dict) else (error if isinstance(error, str) else "")
     suffix = f": {detail}" if detail else ""
     if status in (401, 403):
         return PagerDutyError("auth_failed", f"PagerDuty rejected the API token ({status}){suffix}")
@@ -90,7 +92,7 @@ class PagerDutyClient:
         self._clock = clock
         self._rand = rand
         self._lock = threading.Lock()  # one in-flight request per process
-        self.blocked_until = 0.0  # shared cooldown after a 429 with ratelimit-reset
+        self.blocked_until = 0.0  # shared cooldown after a 429; only written under the lock
         self._http = httpx.Client(
             base_url=settings.base_url,
             timeout=settings.request_timeout_seconds,
@@ -116,17 +118,29 @@ class PagerDutyClient:
         attempt = 0
         while True:
             self._wait_for_cooldown(budget)
-            try:
-                with self._lock:
+            with self._lock:
+                # Re-check under the lock: a request that was queued behind one that just
+                # got a 429 must not be sent. Loop back so the cooldown check waits or fails.
+                if self.blocked_until > self._clock():
+                    continue
+                try:
                     response = self._http.get(path, params=params)
-            except (httpx.TimeoutException, httpx.TransportError):
-                response = None
+                except (httpx.TimeoutException, httpx.TransportError):
+                    response = None
+                if response is None or not response.is_success:
+                    # Decided under the lock so a 429's cooldown is visible before anyone else sends.
+                    wait, final_error = self._plan_retry(response, attempt)
 
             if response is not None and response.is_success:
                 self._throttle(response, budget)
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError:
+                    raise PagerDutyError(
+                        "upstream_unavailable",
+                        "PagerDuty returned a response that is not JSON (a proxy or captive portal "
+                        "may be in the way). Tell the user the data is temporarily unavailable.") from None
 
-            wait, final_error = self._plan_retry(response, attempt)
             if attempt >= self.settings.max_retries or wait > budget[0]:
                 raise final_error(wait)
             self._sleep(wait)
@@ -184,7 +198,9 @@ class PagerDutyClient:
             if reset is not None:
                 self.blocked_until = max(self.blocked_until, self._clock() + reset)
                 return reset + self._rand(0, 0.5), rate_limited
-            return self._rand(0, s.rate_limit_fallback_base_seconds * 2**attempt), rate_limited
+            wait = self._rand(0, s.rate_limit_fallback_base_seconds * 2**attempt)
+            self.blocked_until = max(self.blocked_until, self._clock() + wait)
+            return wait, rate_limited
         if status in RETRYABLE_SERVER_STATUSES:
             retry_after = _header_seconds(response, "Retry-After") if status == 503 else None
             if retry_after is not None:

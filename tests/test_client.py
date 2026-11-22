@@ -223,3 +223,63 @@ def test_passes_filters_through(fake):
     client.paginate("/incidents", "incidents",
                     [("statuses[]", "triggered"), ("statuses[]", "acknowledged")])
     assert fake.requests[0].url.params.get_list("statuses[]") == ["triggered", "acknowledged"]
+
+
+# --- Final review fixes -------------------------------------------------------------------
+import threading  # noqa: E402
+import time as real_time  # noqa: E402
+
+
+def test_call_queued_on_lock_does_not_send_after_429(fake):
+    """B passes the cooldown check while A holds the lock; once A gets a 429, B must not send."""
+    client, _ = make_client(fake)
+    b_result = {}
+
+    def run_b():
+        try:
+            client.get("/b")
+        except PagerDutyError as e:
+            b_result["error"] = e
+
+    b_thread = threading.Thread(target=run_b)
+
+    def a_handler(request):
+        b_thread.start()
+        real_time.sleep(0.2)  # let B pass the pre-lock cooldown check and block on the lock
+        return rl(reset=30)
+
+    fake.add("/a", a_handler)
+    fake.add("/b", {"ok": 1})
+    with pytest.raises(PagerDutyError):
+        client.get("/a")
+    b_thread.join(timeout=5)
+    assert [r.url.path for r in fake.requests] == ["/a"]
+    assert b_result["error"].code == "rate_limited"
+
+
+def test_429_without_headers_sets_shared_cooldown(fake):
+    fake.add("/x", rl())
+    client, _ = make_client(fake, max_retries=0)
+    with pytest.raises(PagerDutyError) as e:
+        client.get("/x")
+    assert e.value.retry_after_seconds == 2.0
+    with client.deadline(1), pytest.raises(PagerDutyError) as e2:
+        client.get("/x")  # 2s cooldown left, only 1s of budget: fail without sending
+    assert e2.value.code == "rate_limited"
+    assert len(fake.requests) == 1
+
+
+def test_2xx_with_non_json_body_is_upstream_unavailable(fake):
+    fake.add("/x", httpx.Response(200, text="<html>captive portal</html>"))
+    client, _ = make_client(fake)
+    with pytest.raises(PagerDutyError) as e:
+        client.get("/x")
+    assert e.value.code == "upstream_unavailable"
+
+
+def test_4xx_with_string_error_body(fake):
+    fake.add("/x", rl(400, body={"error": "bad"}))
+    client, _ = make_client(fake)
+    with pytest.raises(PagerDutyError) as e:
+        client.get("/x")
+    assert e.value.code == "bad_request"

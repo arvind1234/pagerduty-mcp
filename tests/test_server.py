@@ -65,3 +65,11 @@ def test_main_without_token_exits_cleanly(monkeypatch, capsys):
         main()
     assert e.value.code == 1
     assert "PAGERDUTY_API_TOKEN is not set" in capsys.readouterr().err
+
+
+@pytest.mark.anyio
+async def test_unexpected_exception_becomes_internal_error(fake):
+    fake.add("/services", {"services": [{"no_id_or_name": True}], "more": False})
+    result = await server_for(fake).call_tool("list_services", {})
+    data = result_json(result)
+    assert data["error"] == "internal_error"

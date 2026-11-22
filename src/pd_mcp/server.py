@@ -7,6 +7,7 @@ as structured results instead of exceptions, so the model can explain them to th
 from __future__ import annotations
 
 import sys
+import traceback
 from typing import Callable, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -35,6 +36,11 @@ def _safe(tools: Tools, fn: Callable[[], dict]) -> dict:
             return fn()
         except (PagerDutyError, AmbiguousMatch) as e:
             return e.to_dict()
+        except Exception as e:  # last resort: never hand the model a raw traceback
+            traceback.print_exc(file=sys.stderr)
+            return {"error": "internal_error",
+                    "message": f"Unexpected {type(e).__name__} while reading PagerDuty data. "
+                               "Tell the user the tool failed; do not guess the answer."}
 
 
 def build_server(tools: Tools) -> MCPServer:

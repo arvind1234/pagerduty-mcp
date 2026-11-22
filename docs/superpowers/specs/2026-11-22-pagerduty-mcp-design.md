@@ -152,7 +152,8 @@ of affected services (plus extra pages for very large accounts).
   ```json
   {
     "summary": {"total": 4, "acknowledged": 3, "pct_acknowledged": 75,
-                "oldest_unacked_minutes": 42, "services_affected": 2},
+                "oldest_unacked_minutes": 42, "services_affected": 2,
+                "truncated": false},
     "rows": [
       {"service": {"id","name","status"}, "incident": {"id","number","title"},
        "priority": "P1", "urgency": "high", "status": "triggered",
@@ -248,6 +249,7 @@ model can explain them:
 | `not_found` | 404, or no matching service/user/incident |
 | `bad_request` | 400 (e.g. offset cap) |
 | `identity_unknown` | `assigned_to="me"` with an account-level token |
+| `internal_error` | Any unexpected failure (last resort, so the model never gets a raw traceback) |
 
 Ambiguous matches are a normal result (`{"ambiguous": true, "candidates": [...]}`),
 not an error.
