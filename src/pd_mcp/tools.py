@@ -12,7 +12,7 @@ from typing import Callable
 
 from pd_mcp.client import PagerDutyClient, PagerDutyError
 from pd_mcp.config import Settings
-from pd_mcp.shaping import incident_summary, shape_oncall_levels
+from pd_mcp.shaping import extract_links, incident_summary, shape_alert, shape_oncall_levels
 
 WONT_PAGE_STATUSES = {"disabled", "maintenance"}
 OPEN_STATUSES = [("statuses[]", "triggered"), ("statuses[]", "acknowledged")]
@@ -168,3 +168,32 @@ class Tools:
         if not incidents:
             result["message"] = "No open incidents" + (f" matching {', '.join(filters)}" if filters else "")
         return result
+
+    def get_incident_context(self, incident: str) -> dict:
+        """Everything needed to start investigating one incident: 4 requests, no pagination."""
+        ref = (incident or "").strip().lstrip("#").strip()
+        inc = self.client.get(f"/incidents/{ref}")["incident"]
+        inc_id = inc["id"]
+        alerts = self.client.get(f"/incidents/{inc_id}/alerts", [("limit", 10)]).get("alerts", [])
+        notes = self.client.get(f"/incidents/{inc_id}/notes").get("notes", [])
+        log = self.client.get(f"/incidents/{inc_id}/log_entries", [("limit", 20)]).get("log_entries", [])
+        details = {
+            **incident_summary(inc),
+            "description": inc.get("description"),
+            "escalation_policy": _ref(inc.get("escalation_policy")),
+            "conference_bridge": inc.get("conference_bridge"),
+            "html_url": inc.get("html_url"),
+        }
+        shaped_notes = [{"author": (n.get("user") or {}).get("summary"), "created_at": n.get("created_at"),
+                         "content": n.get("content")} for n in notes]
+        timeline = [{"at": e.get("created_at"), "type": (e.get("type") or "").removesuffix("_log_entry"),
+                     "summary": e.get("summary")} for e in log]
+        return {
+            "incident": details,
+            "alerts": [shape_alert(a) for a in alerts],
+            "links": extract_links(alerts),
+            "notes": shaped_notes,
+            "timeline": timeline,
+            "counts": {"alerts_shown": len(alerts), "notes_shown": len(shaped_notes),
+                       "timeline_shown": len(timeline)},
+        }

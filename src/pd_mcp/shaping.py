@@ -84,3 +84,30 @@ def incident_summary(inc: dict) -> dict:
         "assigned_to": [(a.get("assignee") or {}).get("summary") for a in inc.get("assignments") or []],
         "acknowledged_by": acked,
     }
+
+
+def shape_alert(alert: dict) -> dict:
+    """An alert plus the payload the monitoring tool sent (PagerDuty's only 'telemetry')."""
+    body = alert.get("body") or {}
+    return {
+        "id": alert.get("id"),
+        "status": alert.get("status"),
+        "severity": alert.get("severity"),
+        "created_at": alert.get("created_at"),
+        "summary": alert.get("summary"),
+        "details": body.get("details"),
+    }
+
+
+def extract_links(alerts: list[dict]) -> list[dict]:
+    """Links the monitoring tool attached (dashboards, runbooks, log searches), once per URL."""
+    links: list[dict] = []
+    seen: set[str] = set()
+    for alert in alerts:
+        for ctx in (alert.get("body") or {}).get("contexts") or []:
+            href = ctx.get("href")
+            if ctx.get("type") != "link" or not href or href in seen:
+                continue
+            seen.add(href)
+            links.append({"text": ctx.get("text") or href, "href": href, "source_alert_id": alert.get("id")})
+    return links

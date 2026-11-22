@@ -194,3 +194,86 @@ def test_limit_clamped(fake):
     out = tools.list_open_incidents(limit=500)
     assert out["count"] == 100 and out["truncated"] is True
     assert len(paths(fake, "/incidents")) == 1
+
+
+# --- Task 7: get_incident_context --------------------------------------------------------
+from tests.fixtures import alert  # noqa: E402
+
+INC6 = incident("Q1V5DUDCJXCNJT", 6, "This is an open incident", "PG6HW8H", "Widget Pro Beta", "P24Y8QQ",
+                assignees=("Kyle Martinez",))
+
+
+def add_context_routes(fake, inc=INC6, alerts=()):
+    fake.add("/incidents/6", {"incident": inc})
+    fake.add(f"/incidents/{inc['id']}", {"incident": inc})
+    fake.add(f"/incidents/{inc['id']}/alerts", {"alerts": list(alerts), "more": False})
+    fake.add(f"/incidents/{inc['id']}/notes", {"notes": [
+        {"id": "N1", "user": {"summary": "Kyle Martinez"}, "content": "Looking", "created_at": "2026-11-22T10:10:00Z"}]})
+    fake.add(f"/incidents/{inc['id']}/log_entries", {"log_entries": [
+        {"type": "notify_log_entry", "created_at": "2026-11-22T10:01:00Z", "summary": "Notified Kyle Martinez by phone."},
+        {"type": "trigger_log_entry", "created_at": "2026-11-22T10:00:00Z", "summary": "Triggered through the website."}],
+        "more": False})
+
+
+@pytest.mark.parametrize("ref,path", [("6", "/incidents/6"), ("#6", "/incidents/6"), (" 6 ", "/incidents/6"),
+                                      ("Q1V5DUDCJXCNJT", "/incidents/Q1V5DUDCJXCNJT")])
+def test_incident_ref_normalised(fake, ref, path):
+    tools, _ = make_tools(fake)
+    add_context_routes(fake)
+    tools.get_incident_context(ref)
+    assert fake.requests[0].url.path == path
+
+
+def test_context_makes_four_requests_using_real_id(fake):
+    tools, _ = make_tools(fake)
+    add_context_routes(fake)
+    out = tools.get_incident_context("6")
+    assert [r.url.path for r in fake.requests] == [
+        "/incidents/6", "/incidents/Q1V5DUDCJXCNJT/alerts",
+        "/incidents/Q1V5DUDCJXCNJT/notes", "/incidents/Q1V5DUDCJXCNJT/log_entries"]
+    assert fake.requests[1].url.params["limit"] == "10"
+    assert fake.requests[3].url.params["limit"] == "20"
+    assert set(out) == {"incident", "alerts", "links", "notes", "timeline", "counts"}
+    assert out["incident"]["number"] == 6
+    assert out["incident"]["escalation_policy"] == {"id": "P24Y8QQ", "name": "Widget Pro Beta Escalation"}
+    assert out["incident"]["html_url"] == "https://pd.example/incidents/Q1V5DUDCJXCNJT"
+    assert out["notes"] == [{"author": "Kyle Martinez", "created_at": "2026-11-22T10:10:00Z", "content": "Looking"}]
+    assert out["counts"] == {"alerts_shown": 0, "notes_shown": 1, "timeline_shown": 2}
+
+
+def test_context_extracts_telemetry_and_links(fake):
+    tools, _ = make_tools(fake)
+    add_context_routes(fake, alerts=[alert("A1", "Error rate high", details={"error_rate": "12%"},
+                                           links=(("Grafana", "https://grafana.example/d/1"),
+                                                  ("Runbook", "https://wiki.example/rb")))])
+    out = tools.get_incident_context("6")
+    assert out["alerts"][0]["details"] == {"error_rate": "12%"}
+    assert out["links"] == [
+        {"text": "Grafana", "href": "https://grafana.example/d/1", "source_alert_id": "A1"},
+        {"text": "Runbook", "href": "https://wiki.example/rb", "source_alert_id": "A1"}]
+
+
+def test_context_bridge_present_and_absent(fake):
+    tools, _ = make_tools(fake)
+    add_context_routes(fake)
+    assert tools.get_incident_context("6")["incident"]["conference_bridge"] is None
+    bridge = {"conference_number": "+1 555 0100", "conference_url": "https://zoom.example/j/1"}
+    fake2 = type(fake)()
+    tools2, _ = make_tools(fake2)
+    add_context_routes(fake2, inc={**INC6, "conference_bridge": bridge})
+    assert tools2.get_incident_context("6")["incident"]["conference_bridge"] == bridge
+
+
+def test_context_timeline_types(fake):
+    tools, _ = make_tools(fake)
+    add_context_routes(fake)
+    out = tools.get_incident_context("6")
+    assert out["timeline"][0] == {"at": "2026-11-22T10:01:00Z", "type": "notify",
+                                  "summary": "Notified Kyle Martinez by phone."}
+
+
+def test_incident_not_found(fake):
+    tools, _ = make_tools(fake)
+    with pytest.raises(PagerDutyError) as e:
+        tools.get_incident_context("999")
+    assert e.value.code == "not_found"

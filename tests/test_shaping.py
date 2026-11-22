@@ -78,3 +78,29 @@ def test_incident_summary_ack_timeout_counts_as_unacked():
 def test_incident_summary_acknowledged():
     inc = incident("Q1", 6, "t", "S", "Svc", "EP", status="acknowledged", acked_by="Kyle Martinez")
     assert incident_summary(inc)["acknowledged_by"] == [{"name": "Kyle Martinez", "at": "2026-11-22T10:05:00Z"}]
+
+
+# --- Task 7: alerts and links -------------------------------------------------------------
+from pd_mcp.shaping import extract_links, shape_alert  # noqa: E402
+from tests.fixtures import alert  # noqa: E402
+
+
+def test_shape_alert():
+    a = alert("A1", "Error rate high", details={"error_rate": "12%"})
+    assert shape_alert(a) == {"id": "A1", "status": "triggered", "severity": "critical",
+                              "created_at": "2026-11-22T10:00:00Z", "summary": "Error rate high",
+                              "details": {"error_rate": "12%"}}
+
+
+def test_alert_with_null_body():
+    assert shape_alert({"id": "A", "status": "resolved", "body": None})["details"] is None
+
+
+def test_extract_links_dedupes_by_href():
+    a1 = alert("A1", "s", links=(("Grafana", "https://grafana.example/d/1"), ("Runbook", "https://wiki.example/rb")))
+    a2 = alert("A2", "s", links=(("Grafana again", "https://grafana.example/d/1"),))
+    a2["body"]["contexts"].append({"type": "image", "src": "https://img.example/x.png"})
+    assert extract_links([a1, a2, {"id": "A3", "body": None}]) == [
+        {"text": "Grafana", "href": "https://grafana.example/d/1", "source_alert_id": "A1"},
+        {"text": "Runbook", "href": "https://wiki.example/rb", "source_alert_id": "A1"},
+    ]
