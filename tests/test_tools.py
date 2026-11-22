@@ -277,3 +277,89 @@ def test_incident_not_found(fake):
     with pytest.raises(PagerDutyError) as e:
         tools.get_incident_context("999")
     assert e.value.code == "not_found"
+
+
+# --- Task 8: get_incident_status_board ---------------------------------------------------
+BOARD_SERVICES = [service("SA", "A", "EPA", status="critical"), service("SB", "B", "EPB", status="critical")]
+BRIDGE = {"conference_number": "+1 555 0100", "conference_url": "https://zoom.example/j/1"}
+I1 = incident("I1", 1, "Checkout errors", "SA", "A", "EPA", priority="P1", created_at="2026-11-22T10:18:00Z")
+I2 = incident("I2", 2, "Slow search", "SA", "A", "EPA", priority="P1", status="acknowledged",
+              acked_by="Samuel Huang", created_at="2026-11-22T10:00:00Z")
+I3 = incident("I3", 3, "Login down", "SB", "B", "EPB", priority="P1", created_at="2026-11-22T10:40:00Z",
+              bridge=BRIDGE)
+I4 = incident("I4", 4, "Disk filling", "SB", "B", "EPB", priority=None, urgency="high")
+I5 = incident("I5", 5, "Minor", "SB", "B", "EPB", priority="P3", urgency="low")
+
+
+def make_board(fake, incidents=(I1, I2, I3, I4, I5)):
+    tools, _ = make_tools(fake, BOARD_SERVICES)
+    fake.add("/incidents", {"incidents": list(incidents), "more": False})
+    fake.add("/oncalls", {"oncalls": [oncall("EPA", 1, SAM), oncall("EPB", 1, KYLE)], "more": False})
+    return tools
+
+
+def test_board_rows_ranked(fake):
+    out = make_board(fake).get_incident_status_board()
+    assert [r["incident"]["id"] for r in out["rows"]] == ["I1", "I3", "I2"]
+
+
+def test_board_summary(fake):
+    out = make_board(fake).get_incident_status_board()
+    assert out["summary"] == {"total": 3, "acknowledged": 1, "pct_acknowledged": 33,
+                              "oldest_unacked_minutes": 42, "services_affected": 2}
+
+
+def test_board_other_open(fake):
+    out = make_board(fake).get_incident_status_board()
+    assert out["other_open"] == {"unprioritized_high_urgency": 1, "other_priorities": 1}
+
+
+def test_board_by_service(fake):
+    out = make_board(fake).get_incident_status_board()
+    assert {"service": "A", "incidents": 2, "acknowledged": 1} in out["by_service"]
+    assert {"service": "B", "incidents": 1, "acknowledged": 0} in out["by_service"]
+
+
+def test_board_oncall_single_batched_request(fake):
+    make_board(fake).get_incident_status_board()
+    oncall_reqs = paths(fake, "/oncalls")
+    assert len(oncall_reqs) == 1
+    assert sorted(oncall_reqs[0].url.params.get_list("escalation_policy_ids[]")) == ["EPA", "EPB"]
+    assert oncall_reqs[0].url.params.get_list("include[]") == ["users", "contact_methods"]
+    assert len(paths(fake, "/incidents")) == 1
+
+
+def test_board_row_fields(fake):
+    out = make_board(fake).get_incident_status_board()
+    row = next(r for r in out["rows"] if r["incident"]["id"] == "I3")
+    assert row["service"] == {"id": "SB", "name": "B", "status": "critical"}
+    assert row["incident"] == {"id": "I3", "number": 3, "title": "Login down"}
+    assert (row["priority"], row["urgency"], row["status"]) == ("P1", "high", "triggered")
+    assert row["conference_bridge"] == BRIDGE
+    assert row["primary_on_call"] == [{"name": "Kyle Martinez", "phone": "+1 4155550028"}]
+    assert row["age_minutes"] == 20
+    assert row["acknowledged_by"] == []
+    acked = next(r for r in out["rows"] if r["incident"]["id"] == "I2")
+    assert acked["acknowledged_by"] == [{"name": "Samuel Huang", "at": "2026-11-22T10:05:00Z"}]
+    assert acked["conference_bridge"] is None
+
+
+def test_board_empty(fake):
+    out = make_board(fake, incidents=(I4,)).get_incident_status_board()
+    assert out["rows"] == []
+    assert out["message"] == "No open P1 incidents"
+    assert out["summary"]["pct_acknowledged"] is None
+    assert out["summary"]["oldest_unacked_minutes"] is None
+    assert out["other_open"]["unprioritized_high_urgency"] == 1
+    assert paths(fake, "/oncalls") == []
+
+
+def test_board_all_priorities(fake):
+    out = make_board(fake).get_incident_status_board(priorities=[])
+    assert len(out["rows"]) == 5
+    assert out["other_open"] == {"unprioritized_high_urgency": 0, "other_priorities": 0}
+
+
+def test_board_priority_case_insensitive(fake):
+    out = make_board(fake).get_incident_status_board(priorities=["p1", "P3"])
+    assert len(out["rows"]) == 4

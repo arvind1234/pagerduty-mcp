@@ -12,7 +12,13 @@ from typing import Callable
 
 from pd_mcp.client import PagerDutyClient, PagerDutyError
 from pd_mcp.config import Settings
-from pd_mcp.shaping import extract_links, incident_summary, shape_alert, shape_oncall_levels
+from pd_mcp.shaping import (
+    extract_links,
+    format_contact_methods,
+    incident_summary,
+    shape_alert,
+    shape_oncall_levels,
+)
 
 WONT_PAGE_STATUSES = {"disabled", "maintenance"}
 OPEN_STATUSES = [("statuses[]", "triggered"), ("statuses[]", "acknowledged")]
@@ -197,3 +203,88 @@ class Tools:
             "counts": {"alerts_shown": len(alerts), "notes_shown": len(shaped_notes),
                        "timeline_shown": len(timeline)},
         }
+
+    # --- status board ---------------------------------------------------------------------
+
+    def _age_minutes(self, created_at: str | None) -> int | None:
+        if not created_at:
+            return None
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        return int((self._now() - created).total_seconds() // 60)
+
+    def get_incident_status_board(self, priorities: list[str] | None = None,
+                                  assigned_to: str | None = None) -> dict:
+        """Ranked P1 (by default) incidents with primary on-call and bridge, in 2 requests."""
+        wanted = ["P1"] if priorities is None else list(priorities)
+        wanted_lower = {p.strip().lower() for p in wanted}
+        params = list(OPEN_STATUSES)
+        if assigned_to:
+            params.append(("user_ids[]", self.resolve_user_id(assigned_to)))
+        incidents, _ = self.client.paginate("/incidents", "incidents", params)
+
+        matching, unprioritized_high, other_priorities = [], 0, 0
+        for inc in incidents:
+            priority = (inc.get("priority") or {}).get("summary")
+            if not wanted_lower or (priority and priority.lower() in wanted_lower):
+                matching.append(inc)
+            elif priority is None and inc.get("urgency") == "high":
+                unprioritized_high += 1
+            else:
+                other_priorities += 1
+
+        # One batched /oncalls request for every affected escalation policy.
+        ep_ids = sorted({(i.get("escalation_policy") or {}).get("id") for i in matching} - {None})
+        primaries: dict[str, list[dict]] = {}
+        for entry in self._oncalls(ep_ids, primary_only=True) if ep_ids else []:
+            if entry.get("escalation_level") != 1:
+                continue
+            user = entry.get("user") or {}
+            people = primaries.setdefault((entry.get("escalation_policy") or {}).get("id"), [])
+            phones = format_contact_methods(user.get("contact_methods", []))["phone"]
+            person = {"name": user.get("name"), "phone": phones[0] if phones else None}
+            if person not in people:
+                people.append(person)
+
+        status_by_service = {s["id"]: s.get("status") for s in self._services()} if matching else {}
+        rows = []
+        for inc in matching:
+            summary = incident_summary(inc)
+            rows.append({
+                "service": {**summary["service"], "status": status_by_service.get(summary["service"]["id"])},
+                "incident": {"id": summary["id"], "number": summary["number"], "title": summary["title"]},
+                "priority": summary["priority"],
+                "urgency": summary["urgency"],
+                "status": summary["status"],
+                "age_minutes": self._age_minutes(summary["created_at"]),
+                "acknowledged_by": summary["acknowledged_by"],
+                "primary_on_call": primaries.get((inc.get("escalation_policy") or {}).get("id"), []),
+                "conference_bridge": inc.get("conference_bridge"),
+            })
+        # Unacknowledged first, oldest first within each group.
+        rows.sort(key=lambda r: (r["status"] == "acknowledged", -(r["age_minutes"] or 0)))
+
+        acked = sum(1 for r in rows if r["status"] == "acknowledged")
+        unacked_ages = [r["age_minutes"] for r in rows if r["status"] != "acknowledged" and r["age_minutes"] is not None]
+        by_service: dict[str, dict] = {}
+        for r in rows:
+            entry = by_service.setdefault(r["service"]["name"], {"service": r["service"]["name"],
+                                                                 "incidents": 0, "acknowledged": 0})
+            entry["incidents"] += 1
+            entry["acknowledged"] += r["status"] == "acknowledged"
+
+        result = {
+            "summary": {
+                "total": len(rows),
+                "acknowledged": acked,
+                "pct_acknowledged": round(100 * acked / len(rows)) if rows else None,
+                "oldest_unacked_minutes": max(unacked_ages) if unacked_ages else None,
+                "services_affected": len(by_service),
+            },
+            "rows": rows,
+            "by_service": list(by_service.values()),
+            "other_open": {"unprioritized_high_urgency": unprioritized_high, "other_priorities": other_priorities},
+        }
+        if not rows:
+            label = "/".join(wanted) + " " if wanted else ""
+            result["message"] = f"No open {label}incidents"
+        return result
