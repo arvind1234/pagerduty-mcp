@@ -159,3 +159,67 @@ def test_no_throttle_when_remaining_high(fake):
     client, sleeps = make_client(fake)
     client.get("/x")
     assert sleeps == []
+
+
+# --- Task 4: pagination ------------------------------------------------------------------
+
+def _paged(total: int, fail_once_at: int | None = None, always_fail_at: int | None = None):
+    """Route serving `total` fake services in offset/limit pages."""
+    failed = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        limit = int(request.url.params["limit"])
+        if offset == always_fail_at:
+            return rl(500)
+        if offset == fail_once_at and offset not in failed:
+            failed.add(offset)
+            return rl(reset=1)
+        items = [{"id": f"S{i}"} for i in range(offset, min(offset + limit, total))]
+        return httpx.Response(200, json={"services": items, "offset": offset, "limit": limit,
+                                         "more": offset + limit < total})
+    return handler
+
+
+def _offsets(fake):
+    return [int(r.url.params["offset"]) for r in fake.requests]
+
+
+def test_paginates_until_more_false(fake):
+    fake.add("/services", _paged(250))
+    client, _ = make_client(fake)
+    items, truncated = client.paginate("/services", "services")
+    assert len(items) == 250 and truncated is False
+    assert _offsets(fake) == [0, 100, 200]
+    assert {r.url.params["limit"] for r in fake.requests} == {"100"}
+
+
+def test_429_mid_pagination_retries_only_that_page(fake):
+    fake.add("/services", _paged(250, fail_once_at=100))
+    client, _ = make_client(fake)
+    items, _ = client.paginate("/services", "services")
+    assert len(items) == 250
+    assert _offsets(fake) == [0, 100, 100, 200]
+
+
+def test_max_items_truncates(fake):
+    fake.add("/services", _paged(250))
+    client, _ = make_client(fake)
+    items, truncated = client.paginate("/services", "services", max_items=120)
+    assert len(items) == 120 and truncated is True
+
+
+def test_page_failure_raises_not_partial(fake):
+    fake.add("/services", _paged(250, always_fail_at=100))
+    client, _ = make_client(fake)
+    with pytest.raises(PagerDutyError) as e:
+        client.paginate("/services", "services")
+    assert e.value.code == "upstream_unavailable"
+
+
+def test_passes_filters_through(fake):
+    fake.add("/incidents", {"incidents": [], "more": False})
+    client, _ = make_client(fake)
+    client.paginate("/incidents", "incidents",
+                    [("statuses[]", "triggered"), ("statuses[]", "acknowledged")])
+    assert fake.requests[0].url.params.get_list("statuses[]") == ["triggered", "acknowledged"]

@@ -133,6 +133,25 @@ class PagerDutyClient:
             budget[0] -= wait
             attempt += 1
 
+    def paginate(self, path: str, key: str, params: Params = None,
+                 max_items: int = 1000) -> tuple[list[dict], bool]:
+        """Collect a list endpoint page by page (limit=100). Returns (items, truncated).
+
+        Each page goes through get(), so a 429 on page 3 retries page 3 only. If a page
+        finally fails the error propagates: we never return a partial list as if complete.
+        """
+        items: list[dict] = []
+        offset = 0
+        while True:
+            page = self.get(path, list(params or []) + [("limit", 100), ("offset", offset)])
+            items.extend(page.get(key, []))
+            more = bool(page.get("more"))
+            if len(items) >= max_items:
+                return items[:max_items], more or len(items) > max_items
+            if not more:
+                return items, False
+            offset += 100
+
     def _wait_for_cooldown(self, budget: list[float]) -> None:
         """If an earlier 429 told us to back off, wait it out or fail without sending a request."""
         needed = self.blocked_until - self._clock()
