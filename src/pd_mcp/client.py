@@ -7,11 +7,13 @@ and the wait budget that stops a tool call from hanging.
 
 from __future__ import annotations
 
+import contextvars
 import math
 import random
 import threading
 import time
-from typing import Callable
+from contextlib import contextmanager
+from typing import Callable, Iterator
 
 import httpx
 
@@ -20,6 +22,10 @@ from pd_mcp.config import Settings
 Params = "list[tuple[str, str | int]] | None"
 
 RETRYABLE_SERVER_STATUSES = {500, 502, 503, 504}
+
+# Remaining wait budget for the current tool call, shared by every request it makes.
+# Holds a one-element list so nested get() calls can deduct from the same budget.
+_budget: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar("pd_budget", default=None)
 
 
 class PagerDutyError(Exception):
@@ -95,11 +101,21 @@ class PagerDutyClient:
             },
         )
 
+    @contextmanager
+    def deadline(self, seconds: float | None = None) -> Iterator[None]:
+        """Share one wait budget across every request made inside the block (one tool call)."""
+        token = _budget.set([self.settings.wait_budget_seconds if seconds is None else seconds])
+        try:
+            yield
+        finally:
+            _budget.reset(token)
+
     def get(self, path: str, params: Params = None) -> dict:
         """GET a PagerDuty endpoint, retrying 429s and server errors within the wait budget."""
-        budget = self.settings.wait_budget_seconds
+        budget = _budget.get() or [self.settings.wait_budget_seconds]
         attempt = 0
         while True:
+            self._wait_for_cooldown(budget)
             try:
                 with self._lock:
                     response = self._http.get(path, params=params)
@@ -107,14 +123,36 @@ class PagerDutyClient:
                 response = None
 
             if response is not None and response.is_success:
+                self._throttle(response, budget)
                 return response.json()
 
             wait, final_error = self._plan_retry(response, attempt)
-            if attempt >= self.settings.max_retries or wait > budget:
+            if attempt >= self.settings.max_retries or wait > budget[0]:
                 raise final_error(wait)
             self._sleep(wait)
-            budget -= wait
+            budget[0] -= wait
             attempt += 1
+
+    def _wait_for_cooldown(self, budget: list[float]) -> None:
+        """If an earlier 429 told us to back off, wait it out or fail without sending a request."""
+        needed = self.blocked_until - self._clock()
+        if needed <= 0:
+            return
+        if needed > budget[0]:
+            raise rate_limited(needed)
+        self._sleep(needed)
+        budget[0] -= needed
+
+    def _throttle(self, response: httpx.Response, budget: list[float]) -> None:
+        """Slow down a little when PagerDuty says we are close to the limit."""
+        remaining = _header_seconds(response, "ratelimit-remaining")
+        reset = _header_seconds(response, "ratelimit-reset")
+        if remaining is None or reset is None or remaining >= self.settings.throttle_remaining_threshold:
+            return
+        pause = min(1.0, reset / max(remaining, 1), budget[0])
+        if pause > 0:
+            self._sleep(pause)
+            budget[0] -= pause
 
     def _plan_retry(self, response: httpx.Response | None, attempt: int):
         """Return (seconds to wait, error factory if we give up). Raises for non-retryable errors."""
