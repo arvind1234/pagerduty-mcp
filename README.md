@@ -226,4 +226,72 @@ scripts/demo.py         scripted MCP-client demo, one scenario per persona
 
 ## How AI was used
 
-_To be filled in by the author._
+- Claude Code was used to implement this assignment from start to finish.
+- Requirement gathering / brainstorming: I read through the requirement doc and had Claude also do the same. Claude was instructed not to proceed with anything until we were on the same page.
+- What to build
+  - Based on requirement from assignment -  Claude came up with a set of read-only service specific  - like querying for incidents tied to a service, finding who is oncall for a service. 
+  - My overarching instinct was how to present this as a harness-independent demo and to come up with hero personas and flows. 
+  - An exec would be interested in: "can you tabulate and show me how bad is it right now and is anyone on it?", "Show me unacknowledged incidents?"
+  - An oncall engineer might run queries: "Go through unacknowledged tickets for my service and summarize findings for me", "Root cause ticket 123"
+  - [Out of scope]: An automated agent to root cause and mitigate low priority incidents based on runbooks
+  - [Out of scope]: An automated agent to root cause high priority incidents based on runbook and present to user before performing any destructive actions.
+- Brainstorming
+  - Given that certain flows could span across services, I insisted we build a discover services tool that allows the model to find all services given a keyword
+    - this allows us to build dashboard that spans multiple services
+    - this allows us to disambiguate keywords
+    - the assignment listed "payments" service, but the API didn't return a payments service for the test account
+  - Keep things read-only as it is a shared API key
+  - Moved the automated agents to phase 2 as it involved building webhooks and would require investigation
+- Technical design
+    - Lots of back and forth on this, I raised concerns around:
+      - multi threaded app spamming the service
+      - threads across multiple process could end up retrying at the same time
+      - how retrying in response to 429 needs to be deliberate and not spam the service
+    - Claude and I came up with following:
+      - 1 active network call per server process at any given time.
+      - Limits: each network request can be retried 3 times, but also every tool call can only spend a budget of 10s for waiting between retries. Whichever runs out first ends the call, with rate_limited or upstream_unavailable plus retry_after_seconds.
+      - Tool network timeout is 5s. This caps how long a slow network call could stall other network calls behind it.
+      - Network errors and 5xx:
+        - we retry with shorter delay
+        - error out with `upstream_unavailable` if retries or waiting budget is exhausted
+      - 429:
+        - I wanted this strategy to be intentional as unbounded retries will swamp services
+        - Claude suggested we could honor the `ratelimit-reset` header that comes with 429 and retry after that.
+        - If there is no header with 429 we retry with exponential backoff
+      - Retrying across different threads:
+        - Each tool could be invoked independently by the harness
+        - Lock ensures that there is only 1 network request at a time
+        - If any tool call gets a 429, it updates a shared variable to say when the next network request could be made, which could then be used by other threads.
+      - Adding jitter to randomize the retry time:
+        - To randomize the exact times at which the retries are sent out across different processes, we added random jitter
+- Claude went to work:
+  - Used Claude Code's superpowers plugin (brainstorm → spec → plan → TDD) to spec the requirements out; the spec and plan are in [`docs/superpowers/`](docs/superpowers/)
+  - Used the same plugin to do TDD
+  - Claude wrote almost all of the code, as I am not well versed in Python
+  - Claude coached me through the file structure and code organization
+- Independent review:
+  - Once the build was done, a separate reviewer agent (a fresh Claude instance that hadn't written the code) reviewed the whole change against the spec and plan.
+  - It found real bugs, several of them in exactly the multi-threading area I was worried about:
+    - A request already waiting for the lock could still be sent right after another thread got a 429, defeating the shared cooldown. The fix re-checks the cooldown under the lock.
+    - A 429 without rate-limit headers didn't set a cooldown, so other threads kept sending.
+    - "Assigned to me" combined with a 429 was reported as `identity_unknown` instead of `rate_limited`.
+    - Non-JSON responses, string error bodies and malformed incident references leaked raw exceptions instead of structured errors.
+    - The status board dropped the `truncated` flag.
+  - Each fix started with a test that reproduced the bug and failed, then the fix made it pass (commit `ccaa29f`).
+- Disagreement on pagination:
+  - Claude and I disagreed on how pagination was done. Claude's implementation was eager pagination, but I was interested in on-demand.
+  - It turns out we were both right, for different flows.
+  - For the dashboard and other flows where we need to compute values on the total set, we needed eager pagination,
+  - while the list of open incidents could use on-demand pagination.
+- Code modification:
+  - Claude helped me set up my dev environment
+  - Claude guided me through the code changes to make the open incidents pagination on-demand
+  - It also guided me to write unit tests for the same
+- Testing and how the work was checked:
+  - 100 offline tests (`uv run pytest`). The rate-limit tests use a fake clock and a fake PagerDuty at the HTTP layer, so 429s, missing headers, timeouts and the wait budget are checked to exact timings without touching the shared token.
+  - I suggested splitting testing this way: the real test token only for read-only smoke tests (`PD_LIVE=1`, see [Testing](#testing)), and simulated 429s for everything else.
+  - I ran `scripts/demo.py`, which drives the server over MCP the same way Claude does, with one scenario per persona.
+  - Claude helped me test the tools inside Claude Code.
+  - I walked through the code layer by layer with Claude and questioned the parts I didn't understand, then made the on-demand pagination change myself.
+  - Ollama integration was dropped from scope; see [Local models](#local-models).
+
