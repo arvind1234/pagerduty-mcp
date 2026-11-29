@@ -195,6 +195,25 @@ def test_limit_clamped(fake):
     assert out["count"] == 100 and out["truncated"] is True
     assert len(paths(fake, "/incidents")) == 1
 
+def test_open_incidents_next_offset_when_more(fake):
+    tools, _ = make_tools(fake)
+    page1 = [incident(f"Q{i}", i, "t", "S", "Svc", "EP") for i in range(49)]
+    page2 = [incident(f"Q{i}", i, "t", "S", "Svc", "EP") for i in range(49, 98)]
+    page3 = [incident(f"Q{i}", i, "t", "S", "Svc", "EP") for i in range(98, 125)]
+    fake.add("/incidents", {"incidents": page1, "more": True},
+                           {"incidents": page2, "more": True},
+                           {"incidents": page3, "more": False})
+
+    out1 = tools.list_open_incidents(limit=49)
+    out2 = tools.list_open_incidents(limit=49, offset=out1["next_offset"])
+    out3 = tools.list_open_incidents(limit=49, offset=out2["next_offset"])
+    sent = [int(r.url.params.get("offset")) for r in paths(fake, "/incidents")]
+    assert sent == [0, 49, 98]
+    assert out1["next_offset"] == 49
+    assert out2["next_offset"] == 98
+    assert out3["next_offset"] is None
+    assert out1["count"] + out2["count"] + out3["count"] == 125
+
 
 # --- Task 7: get_incident_context --------------------------------------------------------
 from tests.fixtures import alert  # noqa: E402

@@ -5,11 +5,13 @@ coverage and active incidents, e.g. *"Who's on call for Widget Pro Beta?"*, *"Ar
 high-urgency incidents, and has anyone acknowledged them?"*, or *"Tabulate the P1s with who's
 on call and the bridge."*
 
+## Tools
+
 | Tool | What it answers | PagerDuty requests |
 |---|---|---|
 | `list_services(query?)` | Discovery: every service with status (`active`/`warning`/`critical`/`maintenance`/`disabled`) and escalation policy | 1 (cached 60s) |
 | `who_is_on_call(service)` | People on call by escalation level, with first/last name, email, phone, SMS, shift end | 1–2 |
-| `list_open_incidents(service?, urgency?, assigned_to?, limit?)` | Open incidents with assignees and who acknowledged them | 1 (+1 for `assigned_to`) |
+| `list_open_incidents(service?, urgency?, assigned_to?, limit?, offset?)` | Open incidents with assignees and who acknowledged them. The results will start at the offset, if the offset is specified. | 1 (+1 for `assigned_to`) |
 | `get_incident_context(incident)` | One incident: details, bridge, alert payloads, links to dashboards/runbooks/logs, notes, timeline | 4 |
 | `get_incident_status_board(priorities?, assigned_to?)` | Ranked situation report: % acknowledged, oldest unacknowledged, primary on-call + phone, bridge | 2 (+1 if services not cached) |
 
@@ -172,6 +174,18 @@ PD_LIVE=1 PAGERDUTY_API_TOKEN=... uv run pytest tests/test_live.py   # read-only
 - **Unexpected responses** (non-JSON 200s from proxies, malformed incident references) become
   structured errors; anything truly unexpected returns `internal_error` rather than a traceback.
 - **Service list cached 60s**, so a just-created service can take up to a minute to appear.
+- **Pagination is eager where the tool computes over the whole set, on demand where it
+  only lists.** The status board fetches every page (capped at 1,000 incidents, flagged with
+  `truncated`), because % acknowledged and the ranking are wrong on a partial set.
+  `list_open_incidents` returns one page per call plus `next_offset`, and the model asks for
+  the next page by passing it back as `offset`.
+- **Offset paging is stateless.** PagerDuty keeps no cursor between requests, so the model
+  must resend the same filters with each page (the tool description says so). If incidents
+  open or resolve between calls, a page can skip or repeat an item. An opaque cursor token
+  that carries the filters would remove the first risk, not the second.
+- **PagerDuty's paging limit (`offset + limit` ≤ 10,000) is left to PagerDuty.** Its 400 is
+  passed through as `bad_request` with PagerDuty's message. Copying the limit into this code
+  or config would create a second source of truth that drifts if PagerDuty changes it.
 
 ## Local models
 

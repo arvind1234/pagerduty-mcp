@@ -65,12 +65,15 @@ def build_server(tools: Tools) -> MCPServer:
         "List open (triggered or acknowledged) incidents, newest PagerDuty data, optionally "
         "filtered by service, urgency, or assignee. Each incident shows who it is assigned to "
         "and who acknowledged it. assigned_to accepts a name, email, or 'me' (only works with "
-        f"a user-level token). {FIND_SERVICE}"))
+        "a user-level token). offset is used for stateless pagination and tells PagerDuty how many records to skip. "
+        "Set offset to next_offset from the previous response if next_offset is a number and "
+        f"pass same values for service, urgency, assigned_to from previous requests. {FIND_SERVICE}"))
     def list_open_incidents(service: str | None = None,
                             urgency: Literal["high", "low"] | None = None,
                             assigned_to: str | None = None,
-                            limit: int = 50) -> dict:
-        return _safe(tools, lambda: tools.list_open_incidents(service, urgency, assigned_to, limit))
+                            limit: int = 50,
+                            offset: int = 0) -> dict:
+        return _safe(tools, lambda: tools.list_open_incidents(service, urgency, assigned_to, limit, offset))
 
     @server.tool(annotations=READ_ONLY, description=(
         "Everything needed to start investigating one incident (ID or number, e.g. '6'): "

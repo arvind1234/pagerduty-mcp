@@ -158,7 +158,7 @@ class Tools:
     # --- incidents ------------------------------------------------------------------------
 
     def list_open_incidents(self, service: str | None = None, urgency: str | None = None,
-                            assigned_to: str | None = None, limit: int = 50) -> dict:
+                                assigned_to: str | None = None, limit: int = 50, offset: int = 0) -> dict:
         params = list(OPEN_STATUSES)
         filters = []
         if service:
@@ -171,10 +171,12 @@ class Tools:
         if assigned_to:
             params.append(("user_ids[]", self.resolve_user_id(assigned_to)))
             filters.append(f"assigned_to={assigned_to}")
-        incidents, truncated = self.client.paginate(
-            "/incidents", "incidents", params, max_items=max(1, min(int(limit), 100)))
+        page = self.client.get(
+            "/incidents", params + [("limit",  max(1, min(int(limit), 100))), ("offset", offset)])
+        incidents = page.get("incidents", [])
+        more = bool(page.get("more"))
         result = {"incidents": [incident_summary(i) for i in incidents],
-                  "count": len(incidents), "truncated": truncated}
+                  "count": len(incidents), "truncated": more, "next_offset": offset + len(incidents) if more else None}
         if not incidents:
             result["message"] = "No open incidents" + (f" matching {', '.join(filters)}" if filters else "")
         return result
