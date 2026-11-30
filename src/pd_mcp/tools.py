@@ -222,7 +222,7 @@ class Tools:
 
     def get_incident_status_board(self, priorities: list[str] | None = None,
                                   assigned_to: str | None = None) -> dict:
-        """Ranked P1 (by default) incidents with primary on-call and bridge, in 2 requests."""
+        """Ranked P1 (by default) incidents with primary on-call and bridge, in 2 requests (+1 if services not cached)."""
         wanted = ["P1"] if priorities is None else list(priorities)
         wanted_lower = {p.strip().lower() for p in wanted}
         params = list(OPEN_STATUSES)
@@ -253,7 +253,8 @@ class Tools:
             if person not in people:
                 people.append(person)
 
-        status_by_service = {s["id"]: s.get("status") for s in self._services()} if matching else {}
+        services = self._services()
+        status_by_service = {s["id"]: s.get("status") for s in services} if matching else {}
         rows = []
         for inc in matching:
             summary = incident_summary(inc)
@@ -287,6 +288,7 @@ class Tools:
                 "pct_acknowledged": round(100 * acked / len(rows)) if rows else None,
                 "oldest_unacked_minutes": max(unacked_ages) if unacked_ages else None,
                 "services_affected": len(by_service),
+                "total_services": len(services),
                 "truncated": truncated,
             },
             "rows": rows,

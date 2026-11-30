@@ -13,7 +13,7 @@ on call and the bridge."*
 | `who_is_on_call(service)` | People on call by escalation level, with first/last name, email, phone, SMS, shift end | 1–2 |
 | `list_open_incidents(service?, urgency?, assigned_to?, limit?, offset?)` | Open incidents with assignees and who acknowledged them. The results will start at the offset, if the offset is specified. | 1 (+1 for `assigned_to`) |
 | `get_incident_context(incident)` | One incident: details, bridge, alert payloads, links to dashboards/runbooks/logs, notes, timeline | 4 |
-| `get_incident_status_board(priorities?, assigned_to?)` | Ranked situation report: % acknowledged, oldest unacknowledged, primary on-call + phone, bridge | 2 (+1 if services not cached) |
+| `get_incident_status_board(priorities?, assigned_to?)` | Ranked situation report: % acknowledged, oldest unacknowledged, services affected out of the total, primary on-call + phone, bridge | 2 (+1 if services not cached) |
 
 ### API calls per tool
 
@@ -325,11 +325,12 @@ scripts/demo.py         scripted MCP-client demo, one scenario per persona
   - Claude guided me through the code changes to make the open incidents pagination on-demand
   - It also guided me to write unit tests for the same
 - Testing and how the work was checked:
-  - 100 offline tests (`uv run pytest`). The rate-limit tests use a fake clock and a fake PagerDuty at the HTTP layer, so 429s, missing headers, timeouts and the wait budget are checked to exact timings without touching the shared token.
+  - 102 offline tests (`uv run pytest`). The rate-limit tests use a fake clock and a fake PagerDuty at the HTTP layer, so 429s, missing headers, timeouts and the wait budget are checked to exact timings without touching the shared token.
   - I suggested splitting testing this way: the real test token only for read-only smoke tests (`PD_LIVE=1`, see [Testing](#testing)), and simulated 429s for everything else.
   - I ran `scripts/demo.py`, which drives the server over MCP the same way Claude does, with one scenario per persona.
   - Claude helped me test the tools inside Claude Code.
   - I also connected the same server to Codex, with no code changes, and asked the same persona questions. It gave the same answer as Claude: it called `list_services` (to get the total service count) and `get_incident_status_board`.
+  - That extra `list_services` call led to a small change I made myself: the status board summary now includes `total_services`. Afterwards, "Tabulate all open incidents with who's on call and the bridge and summarize overall health" was answered with a single `get_incident_status_board` call in both Claude Code and Codex ("1 of 22 services"). Questions worded around services ("how bad are my services") still call `list_services` too: the wording drives which tools the model picks.
   - I walked through the code layer by layer with Claude and questioned the parts I didn't understand, then made the on-demand pagination change myself.
   - Ollama integration was dropped from scope; see [Local models](#local-models).
 

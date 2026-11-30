@@ -86,7 +86,8 @@ def build_server(tools: Tools) -> MCPServer:
 
     @server.tool(annotations=READ_ONLY, description=(
         "Situation report for open incidents of the given priorities (default ['P1']; pass [] "
-        "for all). Returns a summary (count, % acknowledged, oldest unacknowledged age), rows "
+        "for all). Returns a summary (count, % acknowledged, oldest unacknowledged age, "
+        "services affected, total services in the account), rows "
         "ranked by what needs attention first (unacknowledged, oldest first) with primary "
         "on-call and phone and the conference bridge, and counts of other open incidents "
         "(e.g. high urgency with no priority). Use for 'what should I focus on' or tables of "

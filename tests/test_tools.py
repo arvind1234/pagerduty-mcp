@@ -326,7 +326,20 @@ def test_board_summary(fake):
     out = make_board(fake).get_incident_status_board()
     assert out["summary"] == {"total": 3, "acknowledged": 1, "pct_acknowledged": 33,
                               "oldest_unacked_minutes": 42, "services_affected": 2,
-                              "truncated": False}
+                              "total_services": 2, "truncated": False}
+
+
+def test_board_total_services_counts_unaffected_services(fake):
+    tools, _ = make_tools(fake, BOARD_SERVICES + [service("SC", "C", "EPC")])
+    fake.add("/incidents", {"incidents": [I1], "more": False})
+    fake.add("/oncalls", {"oncalls": [oncall("EPA", 1, SAM)], "more": False})
+    summary = tools.get_incident_status_board()["summary"]
+    assert (summary["services_affected"], summary["total_services"]) == (1, 3)
+
+
+def test_board_empty_still_reports_total_services(fake):
+    out = make_board(fake, incidents=()).get_incident_status_board()
+    assert out["summary"]["total_services"] == 2
 
 
 def test_board_other_open(fake):
