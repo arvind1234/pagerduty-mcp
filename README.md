@@ -15,6 +15,34 @@ on call and the bridge."*
 | `get_incident_context(incident)` | One incident: details, bridge, alert payloads, links to dashboards/runbooks/logs, notes, timeline | 4 |
 | `get_incident_status_board(priorities?, assigned_to?)` | Ranked situation report: % acknowledged, oldest unacknowledged, primary on-call + phone, bridge | 2 (+1 if services not cached) |
 
+### API calls per tool
+
+Each row is one PagerDuty request, in the order the tool makes them. Requests run one at a time
+(see [Rate limits and retries](#rate-limits-and-retries)).
+
+| Tool | When | API call | Filtered by PagerDuty | Filtered in Python | Paging |
+|---|---|---|---|---|---|
+| `list_services` | always | `GET /services` | none | `query` (substring match on name) | all pages, cached 60s |
+| `who_is_on_call` | always | `GET /services` | none | resolve the service: exact ID → exact name → substring | all pages, cached 60s |
+| | if the service has a policy | `GET /oncalls` | `escalation_policy_ids[]` (the service's default policy); `include[]=users,contact_methods` | group by escalation level | all pages |
+| `list_open_incidents` | if `service` is given | `GET /services` | none | resolve the service | all pages, cached 60s |
+| | if `assigned_to` = "me" | `GET /users/me` | none | none | one request, result kept for the process |
+| | if `assigned_to` = a name or email | `GET /users` | `query` | 1 match → its ID; several → ambiguous | one request |
+| | always | `GET /incidents` | `statuses[]` triggered + acknowledged; `service_ids[]`; `urgencies[]`; `user_ids[]` | none | **one page**: `limit` 1–100, `offset`, returns `next_offset` |
+| `get_incident_context` | always | `GET /incidents/{ref}` | ID or number | none | one request |
+| | always | `GET /incidents/{id}/alerts` | `limit=10` | extract links | one request |
+| | always | `GET /incidents/{id}/notes` | none | none | one request |
+| | always | `GET /incidents/{id}/log_entries` | `limit=20` | none | one request |
+| `get_incident_status_board` | if `assigned_to` is given | `GET /users/me` or `GET /users` | `query` | the same name resolution as above | one request |
+| | always | `GET /incidents` | `statuses[]` triggered + acknowledged; `user_ids[]` | **`priorities`** (default P1), plus counts of the non-matching incidents | **all pages**, up to 1,000, `truncated` beyond that |
+| | if anything matched | `GET /oncalls` | `escalation_policy_ids[]` (each incident's own policy, 100 per request); `escalation_levels[]=1`; `include[]=users,contact_methods` | keep level 1 only | all pages |
+| | if anything matched | `GET /services` | none | look up each service's status | all pages, cached 60s |
+
+The status board filters priority in Python because it also reports what didn't match (for
+example, unprioritized high-urgency incidents) and needs the full set for % acknowledged and
+ranking. `who_is_on_call` uses the service's default escalation policy; the status board uses
+each incident's own policy, which can differ if the incident was reassigned.
+
 Design spec: [`docs/superpowers/specs/2026-11-22-pagerduty-mcp-design.md`](docs/superpowers/specs/2026-11-22-pagerduty-mcp-design.md)
 
 ## Quick start
@@ -39,6 +67,15 @@ claude mcp add pagerduty -e PAGERDUTY_API_TOKEN=$PAGERDUTY_API_TOKEN -- uv run -
 ```
 
 Then ask Claude things like the examples below. All tools are marked read-only.
+
+**Codex** (CLI or the Codex desktop app; both read `~/.codex/config.toml`)
+
+```bash
+codex mcp add pagerduty --env PAGERDUTY_API_TOKEN=$PAGERDUTY_API_TOKEN -- uv run --directory /absolute/path/to/this/repo pd-mcp
+```
+
+Desktop apps opened from the Dock don't load your shell profile, so if `uv` isn't found, use its
+full path (`which uv`) as the command.
 
 **Claude Desktop** (`~/Library/Application Support/Claude/claude_desktop_config.json`)
 
@@ -292,6 +329,7 @@ scripts/demo.py         scripted MCP-client demo, one scenario per persona
   - I suggested splitting testing this way: the real test token only for read-only smoke tests (`PD_LIVE=1`, see [Testing](#testing)), and simulated 429s for everything else.
   - I ran `scripts/demo.py`, which drives the server over MCP the same way Claude does, with one scenario per persona.
   - Claude helped me test the tools inside Claude Code.
+  - I also connected the same server to Codex, with no code changes, and asked the same persona questions. It gave the same answer as Claude: it called `list_services` (to get the total service count) and `get_incident_status_board`.
   - I walked through the code layer by layer with Claude and questioned the parts I didn't understand, then made the on-demand pagination change myself.
   - Ollama integration was dropped from scope; see [Local models](#local-models).
 
